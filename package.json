@@ -1,0 +1,27 @@
+{
+  "name": "st-skills",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.20.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "lint": "biome lint assets/*.js scripts/*.mjs test/*.mjs",
+    "format:check": "prettier --check index.html assets/*.js assets/*.css scripts/*.mjs test/*.mjs docs/*.md README.md package.json biome.json",
+    "validate": "node scripts/validate-skills.mjs",
+    "vendor": "node scripts/vendor.mjs",
+    "serve": "python3 -m http.server 4173 --bind 127.0.0.1"
+  },
+  "dependencies": {
+    "dompurify": "3.5.1",
+    "js-yaml": "5.5.1",
+    "marked": "18.4.1"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.10",
+    "jsdom": "31.0.1",
+    "prettier": "3.10.2"
+  }
+}

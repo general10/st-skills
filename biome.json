@@ -1,0 +1,6 @@
+{
+  "linter": { "enabled": true, "rules": { "preset": "recommended" } },
+  "javascript": {
+    "globals": ["window", "document", "navigator", "location", "localStorage"]
+  }
+}

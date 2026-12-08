@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#090909" />
+    <meta
+      name="description"
+      content="ST Skills — 可复用的 Agent 技能。浏览使用说明，一行命令安装到你的工作流。"
+    />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' https://api.github.com https://raw.githubusercontent.com; img-src 'self' https:; object-src 'none'; base-uri 'self'"
+    />
+    <title>ST Skills — 为你的 Agent 添一项技能</title>
+    <link rel="icon" href="./assets/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="./assets/style.css" />
+    <script type="module" src="./assets/app.js"></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">跳转到内容</a>
+    <header class="site-header">
+      <a class="brand" href="#/" aria-label="ST Skills 首页"
+        ><span class="brand-mark" aria-hidden="true">st</span
+        ><span class="brand-slash">/</span>Skills</a
+      >
+      <nav aria-label="主导航">
+        <a href="#/" class="nav-directory">技能目录</a>
+        <a data-repository-link target="_blank" rel="noopener noreferrer"
+          >GitHub <span aria-hidden="true">↗</span></a
+        >
+      </nav>
+    </header>
+    <main id="main" tabindex="-1">
+      <section id="home" class="page-shell">
+        <div class="hero">
+          <div class="hero-wordmark" aria-label="ST Skills">
+            <span class="eyebrow">ST / OPEN SKILL COLLECTION</span>
+            <h1>SKILLS<span class="wordmark-dot">.</span></h1>
+            <span class="hero-caption">LESS REPETITION. MORE POSSIBILITY.</span>
+          </div>
+          <div class="hero-intro">
+            <h2>把熟悉的工作流，<br />变成 Agent 的技能。</h2>
+            <p>
+              一份说明，一个可复用的能力。<br />找到合适的
+              Skill，用一行命令开始。
+            </p>
+          </div>
+        </div>
+        <div class="getting-started">
+          <div>
+            <span class="eyebrow">从这里开始 / GET STARTED</span
+            ><button
+              class="command command-home"
+              id="copy-all"
+              type="button"
+              aria-label="复制仓库安装命令"
+            >
+              <span class="prompt" aria-hidden="true">$</span
+              ><code id="install-all"></code
+              ><svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="8" y="8" width="12" height="12" rx="2" />
+                <path d="M16 8V4H4v12h4" />
+              </svg>
+            </button>
+          </div>
+          <div class="agent-support">
+            <span class="eyebrow">融入你的工作环境 / WORKS WITH</span>
+            <div class="agent-names">
+              <span>Codex</span><span>Claude Code</span><span>Cursor</span
+              ><span class="agent-more">& more</span>
+            </div>
+          </div>
+        </div>
+        <section class="directory" aria-labelledby="directory-title">
+          <div class="section-heading">
+            <h2 id="directory-title">
+              探索技能 <span class="section-en">EXPLORE THE COLLECTION</span>
+            </h2>
+            <button class="text-button" id="refresh" type="button">
+              刷新目录 <span aria-hidden="true">↻</span>
+            </button>
+          </div>
+          <div class="search-box">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="10.5" cy="10.5" r="6.5" />
+              <path d="m16 16 5 5" /></svg
+            ><label class="sr-only" for="search">搜索技能</label
+            ><input
+              id="search"
+              type="search"
+              placeholder="搜索名称、用途或关键词…"
+              autocomplete="off"
+            /><kbd aria-hidden="true">/</kbd>
+          </div>
+          <div class="list-meta">
+            <span class="active-filter"
+              >全部技能 <span id="skill-count">—</span></span
+            ><span id="sync-label">正在读取仓库</span>
+          </div>
+          <p id="catalog-notice" class="notice" role="status" hidden></p>
+          <div class="list-heading" aria-hidden="true">
+            <span>#</span><span>技能 / SKILL</span><span>版本</span
+            ><span></span>
+          </div>
+          <div id="skill-list" aria-live="polite" aria-busy="true">
+            <div class="empty-state">正在发现技能…</div>
+          </div>
+          <p class="directory-note">
+            从一次经验，到每一次执行。<a
+              data-skills-link
+              target="_blank"
+              rel="noopener noreferrer"
+              >在 GitHub 查看全部技能 <span aria-hidden="true">↗</span></a
+            >
+          </p>
+        </section>
+      </section>
+      <section id="detail" class="page-shell detail-page" hidden></section>
+    </main>
+    <footer class="site-footer page-shell">
+      <div>
+        <a class="footer-brand" href="#/">ST / SKILLS</a
+        ><span>让经验可以复用。</span>
+      </div>
+      <a data-repository-link target="_blank" rel="noopener noreferrer"
+        >在 GitHub 上维护 <span aria-hidden="true">↗</span></a
+      >
+    </footer>
+    <div id="toast" class="toast" role="status" hidden></div>
+    <noscript
+      ><p class="noscript">
+        请启用 JavaScript 查看技能目录，或直接访问
+        <a href="https://github.com/general10/st-skills/tree/main/skills"
+          >GitHub 技能目录</a
+        >。
+      </p></noscript
+    >
+  </body>
+</html>
