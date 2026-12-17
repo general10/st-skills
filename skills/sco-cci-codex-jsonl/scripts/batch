@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+repo="${CODEX_TEST_REPO:-$HOME/projects/codex-test}"
+: "${CCI_RUN_HOME:?Set CCI_RUN_HOME to a private folder with context.json and zta/}"
+export SCO_HOME="$CCI_RUN_HOME/zta/binroot" SCO_CONFIG="$CCI_RUN_HOME/zta/config"
+export SCO_DATA_HOME="$CCI_RUN_HOME/zta/data" SCO_UPDATE_NOTICE=false
+platform="$repo/cci-codex/platform"
+if [[ "${1:-}" == sco ]]; then
+    shift
+    exec "$SCO_HOME/bin/sco" "$@"
+fi
+if [[ "${1:-}" == send || "${1:-}" == resume-setup ]]; then
+    if [[ -s "$CCI_RUN_HOME/aoss-client.url" && " $* " != *" --aoss-client-url "* ]]; then
+        set -- "$@" --aoss-client-url "$(cat "$CCI_RUN_HOME/aoss-client.url")"
+    fi
+fi
+exec "$platform/.venv/bin/python" "$platform/afs_cci.py" --config "$CCI_RUN_HOME/context.json" "$@"

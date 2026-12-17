@@ -1,5 +1,9 @@
 # 变更记录
 
+## 2026-12-17 · 发布 SCO CCI 批处理技能
+
+- 新增 `sco-cci-codex-jsonl` 技能和 `scripts/batch` 入口，支持在挂载 AFS 的 CCI 实例上批量执行 Codex JSONL 请求、回读结果并释放实例。脚本复用本机 `codex-test` 项目的运行环境，按任务隔离 SCO 配置。安装后需另行准备该项目和私有运行目录，凭据与运行数据不随技能发布。
+
 ## 2026-12-10 · 发布 EnvHub 技能
 
 - 将 EnvHub 技能纳入标准 skills/envhub 目录，保留操作手册和标准库 API 客户端；扩展元信息统一放入 metadata，版本保持 1.1.0。网站自动发现并展示该技能，Skills CLI 可按 envhub 名称安装；后续更新沿用同一目录，无需维护手工目录或修改网站代码。个人 API Key 仍由使用者通过环境变量或私有文件提供。
