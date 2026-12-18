@@ -20,5 +20,5 @@ MAX_REPLACEMENTS = 10
 MODEL = ""
 OUTPUT_DIR = ""
 
-# 填写可信号池的 HTTPS 地址，留空时使用本项目管理员已配置的地址。
+# 在私有副本中填写可信号池 HTTPS 地址。仅已配置 ~/.config/ags-codex-jsonl/platform.url 时可留空。
 CODEX_MANAGED_URL = ""

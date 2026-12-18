@@ -1,11 +1,66 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-repo="${CODEX_TEST_REPO:-$HOME/projects/codex-test}"
-script="$repo/cci-codex/platform/ags_batch.py"
-py="${AGS_BATCH_PYTHON:-$repo/.local/ags-codex-jsonl/.venv/bin/python}"
-if [[ ! -f "$script" || ! -x "$py" ]]; then
-    echo '请先按 SKILL.md 准备 codex-test 和 AGS 专用 Python 环境。' >&2
+here="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+script="$here/ags_batch.py"
+requirements="$here/requirements-ags.txt"
+for file in "$script" "$requirements" "$here"/{ags_agent,afs_runtime,afs_sessions,afs_slots}.py; do
+    [[ -r "$file" ]] || { echo 'Skill 文件不完整，请重新安装 ags-codex-jsonl。' >&2; exit 2; }
+done
+
+check_only=false
+for arg in "$@"; do
+    case "$arg" in --check|-h|--help) check_only=true ;; esac
+done
+py="${AGS_BATCH_PYTHON:-}"
+usable() { "$1" -I -B -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; }
+if [[ -z "$py" ]]; then
+    for candidate in python3.12 python3 python3.11 python3.13 python3.14; do
+        if usable "$candidate"; then py="$candidate"; break; fi
+    done
+    if [[ -z "$py" ]] && command -v uv >/dev/null; then
+        py="$(uv python find --offline --no-project --no-config 3.12 2>/dev/null || true)"
+    fi
+fi
+if [[ -n "$py" ]] && ! usable "$py"; then
+    echo 'AGS_BATCH_PYTHON 需要指向可用的 Python 3.11 或更新版本。' >&2
     exit 2
 fi
-exec "$py" -B "$script" "$@"
+if "$check_only"; then
+    if [[ -z "$py" ]]; then
+        echo '离线检查需要 Python 3.11+。可先运行 uv python install 3.12。' >&2
+        exit 2
+    fi
+    exec "$py" -E -s -B "$script" "$@"
+fi
+
+has_sdk() {
+    "$1" -I -B -c '
+import importlib.metadata as md, pathlib, sys
+for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
+    name, version = line.split("==")
+    if md.version(name) != version:
+        sys.exit(1)
+from e2b_code_interpreter import Sandbox
+' "$requirements" 2>/dev/null
+}
+if [[ -n "$py" ]] && has_sdk "$py"; then
+    exec "$py" -E -s -B "$script" "$@"
+fi
+if [[ -z "${AGS_BATCH_PYTHON:-}" ]] && command -v uv >/dev/null; then
+    exec uv run --no-project --no-config --isolated --quiet --python 3.12 \
+        --with-requirements "$requirements" python -E -s -B "$script" "$@"
+fi
+if [[ -z "$py" ]]; then
+    echo '请安装 uv 或 Python 3.11+。' >&2
+    exit 2
+fi
+stamp="$("$py" -I -B -c 'import hashlib,pathlib,sys; print(sys.implementation.cache_tag+"-"+hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()[:16])' "$requirements")"
+venv="${XDG_CACHE_HOME:-$HOME/.cache}/ags-codex-jsonl/$stamp"
+if ! has_sdk "$venv/bin/python"; then
+    if ! "$py" -I -B -m venv "$venv" || ! "$venv/bin/python" -I -B -m pip --isolated install --disable-pip-version-check -q -r "$requirements" >/dev/null 2>&1 || ! has_sdk "$venv/bin/python"; then
+        echo 'SDK 准备失败，请检查 venv、pip 和依赖源，或用 AGS_BATCH_PYTHON 指定配套环境。' >&2
+        exit 2
+    fi
+fi
+exec "$venv/bin/python" -E -s -B "$script" "$@"
