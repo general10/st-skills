@@ -1,0 +1,24 @@
+# 必填。请在本机私有副本中填写，密钥直接填值。
+CODEX_PERSONAL_KEY = ""
+E2B_API_KEY = ""
+E2B_DOMAIN = ""        # 例如 ap-beijing.tencentags.com
+AGS_TEMPLATE = ""      # 例如 codex-data-process
+JSONL_PATH = ""        # 例如 /data/questions.jsonl 或 ./questions.jsonl
+
+# 可选。默认 1 个沙盒 × 5 个账号 × 5 个会话。
+SANDBOXES = 1
+SLOTS = 5
+SLOT_MAX_SESSIONS = 5
+SLOT_PORT_BASE = 18100
+PROXY_MODE = "relay"
+SANDBOX_TIMEOUT = 86400
+ROW_TIMEOUT = 600
+MAX_RETRIES = 0
+MAX_REPLACEMENTS = 10
+
+# 留空时按每题的 request.model 运行，并在输入文件旁创建新的输出目录。
+MODEL = ""
+OUTPUT_DIR = ""
+
+# 填写可信号池的 HTTPS 地址，留空时使用本项目管理员已配置的地址。
+CODEX_MANAGED_URL = ""

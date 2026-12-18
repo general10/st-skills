@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+repo="${CODEX_TEST_REPO:-$HOME/projects/codex-test}"
+script="$repo/cci-codex/platform/ags_batch.py"
+py="${AGS_BATCH_PYTHON:-$repo/.local/ags-codex-jsonl/.venv/bin/python}"
+if [[ ! -f "$script" || ! -x "$py" ]]; then
+    echo '请先按 SKILL.md 准备 codex-test 和 AGS 专用 Python 环境。' >&2
+    exit 2
+fi
+exec "$py" -B "$script" "$@"

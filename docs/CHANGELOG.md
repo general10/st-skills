@@ -1,5 +1,9 @@
 # 变更记录
 
+## 2026-12-18 · 发布 AGS Codex JSONL 批处理技能
+
+- 新增 `ags-codex-jsonl` 1.4.0，提供操作说明、TOML 配置模板和 `scripts/batch` 入口。技能通过单份本机配置调用 `codex-test` 的 AGS 运行器，支持离线预检、并发处理 JSONL 和逐题回收结果。安装后需另行准备配套运行器和 Python 环境，凭据与任务数据留在分发包之外。
+
 ## 2026-12-17 · 发布 SCO CCI 批处理技能
 
 - 新增 `sco-cci-codex-jsonl` 技能和 `scripts/batch` 入口，支持在挂载 AFS 的 CCI 实例上批量执行 Codex JSONL 请求、回读结果并释放实例。脚本复用本机 `codex-test` 项目的运行环境，按任务隔离 SCO 配置。安装后需另行准备该项目和私有运行目录，凭据与运行数据不随技能发布。
