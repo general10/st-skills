@@ -40,12 +40,12 @@ INPUT = "JSONL_PATH"
 DEFAULT_TIMEOUT = 86400
 DEFAULT_SANDBOXES = 1
 DEFAULT_SLOTS_PER_SANDBOX = 5
+SLOT_SETTING = "SLOTS"
 DEFAULT_MODEL = "gpt-6.3-astra"
 REQUIRED = (agent.POOL_ENV, SDK_KEY, DOMAIN, TEMPLATE, INPUT)
 NUMERIC = {
     "SANDBOXES": DEFAULT_SANDBOXES,
-    "SLOTS": DEFAULT_SLOTS_PER_SANDBOX,
-    "SLOT_MAX_SESSIONS": core.DEFAULT_SLOT_MAX_SESSIONS,
+    "SLOT_MAX_SESSIONS": core.MAX_SESSIONS_PER_ACCOUNT,
     "SLOT_PORT_BASE": slots.DEFAULT_PORT_BASE,
     "ROW_TIMEOUT": 600,
     "SANDBOX_TIMEOUT": DEFAULT_TIMEOUT,
@@ -53,11 +53,12 @@ NUMERIC = {
     "MAX_REPLACEMENTS": core.MAX_SLOT_REPLACEMENTS,
 }
 OPTIONAL = ("PROXY_MODE", "OUTPUT_DIR", "MODEL", "CODEX_MANAGED_URL")
-CONFIG_KEYS = frozenset((*REQUIRED, *NUMERIC, *OPTIONAL))
+CONFIG_KEYS = frozenset((*REQUIRED, *NUMERIC, *OPTIONAL, SLOT_SETTING))
 SDK_TIMEOUT = 90
 MAX_INSTALL_SECONDS = 1800
 MAX_INITIALIZATION_RETRIES = 10
 PARALLEL_INSTALLERS = 4
+FINAL_RELEASE = "final_release"
 INITIALIZATION_RETRIES = "initialization_retries"
 TIMING = "timing"
 QUOTA_USAGE = "weekly_quota_usage"
@@ -145,6 +146,19 @@ def load_config(path):
         if type(number) is not int:
             raise ValueError(f"{key} must be an integer")
         options[key.lower()] = number
+    counts = data.get(SLOT_SETTING, DEFAULT_SLOTS_PER_SANDBOX)
+    if not is_toml and isinstance(counts, str):
+        try:
+            counts = int(counts) if re.fullmatch(r"[0-9]+", counts) else json.loads(counts)
+        except ValueError:
+            raise ValueError("Invalid SLOTS setting") from None
+    if isinstance(counts, list):
+        if not counts or len(counts) != options["sandboxes"] or any(type(n) is not int or n < 1 for n in counts):
+            raise ValueError("SLOTS must contain one positive integer per sandbox")
+    elif type(counts) is not int or counts < 1:
+        raise ValueError("SLOTS must be a positive integer or list")
+    options["slots"] = counts
+    core.session_limit(options)
     mode = data.get("PROXY_MODE", core.DEFAULT_PROXY_MODE)
     if mode not in core.PROXY_MODES:
         raise ValueError("Invalid PROXY_MODE")
@@ -210,6 +224,20 @@ def inspect_input(path):
 
 
 def allocation(rows, requested, per_box):
+    if isinstance(per_box, list):
+        # Distribute scarce rows evenly, never exceeding any sandbox's capacity.
+        if rows >= sum(per_box):
+            return per_box.copy()
+        sizes = [0] * min(rows, requested)
+        pending = list(range(len(sizes)))
+        while rows and pending:
+            take = max(1, rows // len(pending))
+            for i in pending:
+                n = min(take, per_box[i] - sizes[i], rows)
+                sizes[i] += n
+                rows -= n
+            pending = [i for i in pending if sizes[i] < per_box[i]]
+        return sizes
     count = min(rows, requested * per_box)
     boxes = min(requested, count)
     return [count // boxes + int(i < count % boxes) for i in range(boxes)]
@@ -634,8 +662,15 @@ class SandboxSlot(slots.AccountSlot):
             raise OSError(f"Sandbox transfer failed ({type(exc).__name__})") from None
 
     def close(self):
-        if self.current:
-            self.retire(bool(self.current.get("reason")))
+        """Final cleanup only. No acquisition or replacement can follow the drain."""
+        with self.condition:
+            # A lost row can disable a draining slot before rotation. At this
+            # point all request workers have joined; only active work blocks close.
+            if self.active:
+                raise RuntimeError("Slot is not drained")
+            self.disabled = True
+            if self.current is not None:
+                self.release_current(bool(self.current.get("reason")))
 
 
 class Batch:
@@ -649,6 +684,7 @@ class Batch:
         self.depots = {}
         self.queue_done = threading.Event()
         self.live_quota = {}
+        self.final_release = {}
         self.baseline = {}
         self.status = [{"index": i + 1, "stage": "pending", "slots": []} for i in range(len(sizes))]
 
@@ -817,12 +853,54 @@ class Batch:
         with ThreadPoolExecutor(max_workers=len(self.sizes)) as pool:
             list(pool.map(self.open_box, range(len(self.sizes))))
 
-    def close(self):
-        for slot in list(self.channels.values()):
+    def release_accounts(self):
+        """After startup and dispatch join, different leases can close independently."""
+        pending = [slot for slot in self.channels.values() if slot.current is not None]
+        unstarted = {slot.number: slot for slot in pending}
+        tags = Counter(slot.current.get("account_tag") for slot in pending)
+        start = time.monotonic()
+        running = peak = 0
+
+        def release(slot):
+            nonlocal running, peak
+            began = time.monotonic()
+            with self.state_lock:
+                if unstarted.pop(slot.number, None) is None:
+                    return
+                running += 1
+                peak = max(peak, running)
             try:
+                tag = slot.current.get("account_tag")
+                if not tag or tags[tag] != 1:
+                    raise RuntimeError("Ambiguous final lease")
                 slot.close()
             except Exception as exc:  # noqa: BLE001 - continue cleanup for every slot
                 slot.audit["release_error"] = type(exc).__name__
+            finally:
+                slot.audit["final_release_seconds"] = duration(began, time.monotonic())
+                with self.state_lock:
+                    running -= 1
+
+        if pending:
+            try:
+                with ThreadPoolExecutor(max_workers=len(pending)) as pool:
+                    list(pool.map(release, pending))
+            except (RuntimeError, OSError):
+                # submit() may enqueue work before failing to create a thread.
+                # Join the pool first and handle only never-started slots here.
+                for slot in list(unstarted.values()):
+                    release(slot)
+        self.final_release = {
+            "slots": len(pending),
+            "peak": peak,
+            "duration_seconds": duration(start, time.monotonic()),
+            "unconfirmed_slots": sorted(
+                slot.number for slot in self.channels.values() if slot.audit.get("release_error")
+            ),
+        }
+
+    def close(self):
+        self.release_accounts()
         for info in self.status:
             remote = self.boxes.get(info.get("sandbox_id"))
             if not remote:
@@ -839,12 +917,13 @@ class Batch:
             info["stage"] = "closed" if info["closed"] else "cleanup_unconfirmed"
         self.persist()
         if not self.boxes:
-            return True
+            return not self.final_release["unconfirmed_slots"]
         try:
             remaining = slots.snapshot(self.task)
             # Older devices may expire independently. Flag unexplained new
             # bindings and additional devices without trying to release them.
-            return all(s.get("closed", True) for s in self.status) and all(
+            closed = all(s.get("closed", True) for s in self.status)
+            return closed and not self.final_release["unconfirmed_slots"] and all(
                 tag in self.baseline
                 and row.get("binding_epoch") == self.baseline[tag][0]
                 and row["device_count"] <= self.baseline[tag][1]
@@ -951,6 +1030,7 @@ def run_batch(sdk, opts, task, source, output, sizes, expected, digest):
         if sampler is not None:
             sampler.join()
         summary["released"] = batch.close()
+        summary[FINAL_RELEASE] = batch.final_release
         summary["preexisting_accounts"] = len(batch.baseline)
         if not summary["released"]:
             summary["cleanup_error"] = "release_unconfirmed"
@@ -997,7 +1077,7 @@ def main(argv=None):
         "sandbox_timeout": args.sandbox_timeout,
         "deadline": time.time() + args.sandbox_timeout - 150,
         "model": args.model,
-        "slots": args.slots,
+        "slots": max(args.slots) if isinstance(args.slots, list) else args.slots,
         "proxy_mode": args.proxy_mode,
         "slot_port_base": args.slot_port_base,
         "row_timeout": args.row_timeout,

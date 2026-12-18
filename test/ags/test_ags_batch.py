@@ -304,7 +304,7 @@ def setup_fixture(tmp_path, monkeypatch, n):
     return sdk, options, task, source, state
 
 
-@pytest.mark.parametrize("sizes", [[5], [2, 2]])
+@pytest.mark.parametrize("sizes", [[5], [2, 2], [8]])
 def test_real_file_queue(tmp_path, monkeypatch, sizes):
     peak = sum(sizes) * 5
     rows = peak + 2
@@ -1135,3 +1135,259 @@ def test_detached_images_duplicate_ids_and_private_tickets(tmp_path, monkeypatch
         assert r["images"][0]["sha256"] == digest
         assert (output / r["images"][0]["path"]).read_bytes() == payload
         assert core.PICKUP not in r and "_epoch" not in r
+
+
+@pytest.mark.parametrize("suffix", [".toml", ".env"])
+@pytest.mark.parametrize(("boxes", "slots_value", "expected"), [
+    (1, "8", [8]), (2, "[8, 3]", [8, 3]), (2, "[1, 20]", [1, 11]), (3, "[9, 2, 9]", [5, 2, 5]),
+])
+def test_per_box_capacity_above_five(tmp_path, capsys, suffix, boxes, slots_value, expected):
+    path = config_file(tmp_path, suffix)
+    with path.open("a") as f:
+        f.write(f"SANDBOXES={boxes}\nSLOTS={slots_value}\nSLOT_MAX_SESSIONS=5\n")
+    assert ags.main(["--config", str(path), "--check"]) == 0
+    log = capsys.readouterr().out
+    assert f"slots={expected}," in log
+    assert f"sessions_per_slot=5, total_limit={sum(expected) * 5}" in log
+    assert ags.allocation(1, 2, [3, 9]) == [1]
+
+
+@pytest.mark.parametrize("setting", [
+    "SLOT_MAX_SESSIONS=6", "SLOT_MAX_SESSIONS=0", "SLOT_MAX_SESSIONS=true",
+    "SLOTS=[1, 2]", "SLOTS=[0]", "SLOTS=[]", "SLOTS=[false]", "SLOTS=[3.0]",
+    "SLOTS=[8]\nSLOT_PORT_BASE=65530",
+])
+def test_reject_invalid_limits_before_cloud_access(tmp_path, setting):
+    path = config_file(tmp_path)
+    with path.open("a") as f:
+        f.write(setting + "\n")
+    with pytest.raises(ValueError):
+        ags.main(["--config", str(path), "--check"])
+    with pytest.raises(ValueError, match="SLOT_MAX_SESSIONS"):
+        core.session_limit({"slot_max_sessions": 6})
+
+
+@pytest.mark.parametrize("sizes", [[8], [6, 2], [1]])
+def test_parallel_release_after_drain_before_kill(tmp_path, monkeypatch, sizes):
+    n = sum(sizes)
+    sdk, opts, task, source, state = setup_fixture(tmp_path, monkeypatch, n)
+    output = tmp_path / "out"
+    closing = threading.Barrier(n, timeout=5)
+    lock = threading.Lock()
+    checked = []
+    quota_calls = {}
+    original_kill = FakeBox.kill
+    original_sample = ags.Batch.sample_traffic
+
+    def one(runtime, out, number, raw):
+        return {"line": number, "id": json.loads(raw)["id"], "ok": True, "answer": "OK"}
+
+    def quota(runtime):
+        slot = runtime["slot"]
+        with lock:
+            quota_calls[slot] = quota_calls.get(slot, 0) + 1
+            final = quota_calls[slot] == 2
+        if final:
+            assert len(list((output / core.BY_ID).glob("*.json"))) == n
+            assert len((output / core.RESULTS).read_bytes().splitlines()) == n
+            closing.wait()  # A global lock or a five-worker cap will break the barrier.
+        return {"observed_at": time.time(), "windows": {}, "status": "no_weekly_window"}
+
+    def sample(batch, info, remote, **kwargs):
+        if kwargs.get("final"):
+            checked.append(("sample", len(state.released), len(state.active)))
+        return original_sample(batch, info, remote, **kwargs)
+
+    def kill(box):
+        checked.append(("kill", len(state.released), len(state.active)))
+        return original_kill(box)
+
+    monkeypatch.setattr(ags.Batch, "sample_traffic", sample)
+    monkeypatch.setattr(FakeBox, "kill", kill)
+    monkeypatch.setattr(agent, "read_weekly_quota", quota)
+    monkeypatch.setattr(core, "one", one)
+    report = ags.run_batch(sdk, opts, task, source, output, sizes, *ags.inspect_input(source))
+    assert report["released"] and report["failed"] == 0
+    assert checked == [("sample", n, 0), ("kill", n, 0)] * len(sizes)
+    assert len({tag for tag, _ in state.released}) == n
+    assert all(not abnormal for _, abnormal in state.released)
+    assert len(report["weekly_quota_usage"]) == n
+    assert all(q["sample_count"] == 2 for q in report["weekly_quota_usage"])
+    stats = report["final_release"]
+    assert stats["slots"] == stats["peak"] == n
+    assert stats["unconfirmed_slots"] == []
+    boxes = json.loads((output / ags.STATUS).read_bytes())["sandboxes"]
+    assert all(0 <= s["final_release_seconds"] <= stats["duration_seconds"]
+               for box in boxes for s in box["slots"])
+
+
+@pytest.mark.parametrize("mode", ["lost", "mismatch", "shared", "still_bound", "unconfirmed"])
+def test_release_error_isolated_and_preserves_other_leases(tmp_path, monkeypatch, mode):
+    sdk, opts, task, source, state = setup_fixture(tmp_path, monkeypatch, 3)
+    state.active["prior"] = {"binding_epoch": 7, "device_count": 1, "devices": []}
+    original = ags.SandboxSlot.exchange
+    original_close = ags.SandboxSlot.close
+    calls = []
+
+    def close(slot):
+        if slot.number == 2 and mode == "shared":
+            state.active[slot.current["account_tag"]]["device_count"] = 2
+        return original_close(slot)
+
+    def exchange(slot, request, timeout):
+        if request["op"] != slots.CLOSE:
+            return original(slot, request, timeout)
+        calls.append(slot.number)
+        response = original(slot, request, timeout)
+        if slot.number == 2:
+            if mode == "lost":
+                raise OSError("Do not log transport details")
+            if mode == "mismatch":
+                response["audit"]["device_tag"] = "different"
+            if mode == "unconfirmed":
+                response["audit"]["released"] = False
+            if mode == "still_bound":
+                state.active[slot.current["account_tag"]] = {"device_count": 1, "devices": []}
+        return response
+
+    def one(runtime, out, number, raw):
+        return {"line": number, "id": json.loads(raw)["id"], "ok": True, "answer": "OK"}
+
+    monkeypatch.setattr(ags.SandboxSlot, "close", close)
+    monkeypatch.setattr(ags.SandboxSlot, "exchange", exchange)
+    monkeypatch.setattr(core, "one", one)
+    output = tmp_path / "out"
+    report = ags.run_batch(sdk, opts, task, source, output, [3], *ags.inspect_input(source))
+    assert report["rows"] == 3 and not report["failed"]
+    assert not report["released"] and report["cleanup_error"] == "release_unconfirmed"
+    assert report["final_release"]["unconfirmed_slots"] == [2]
+    assert sorted(calls) == ([1, 3] if mode == "shared" else [1, 2, 3])
+    assert all(b.killed for b in sdk.boxes.values())
+    assert state.active["prior"]["binding_epoch"] == 7
+    raw = (output / ags.STATUS).read_text()
+    assert "Do not log" not in raw
+    assert [s["slot"] for s in json.loads(raw)["sandboxes"][0]["slots"] if s.get("release_error")] == [2]
+
+
+def test_runtime_rotation_still_holds_shared_lock(monkeypatch):
+    lock = threading.Lock()
+    slot = ags.SandboxSlot({"slot_port_base": 18100, "job": "offline"}, SimpleNamespace(id="fake"),
+                           1, 1, False, lock, set())
+    calls = []
+    monkeypatch.setattr(slot, "release_current", lambda abnormal: calls.append((lock.locked(), abnormal)))
+    slot.retire(True)
+    slot.current = {"reason": core.CAPACITY}
+    slot.active = 1
+    with pytest.raises(RuntimeError, match="drained"):
+        slot.close()
+    slot.active = 0
+    slot.close()
+    assert calls == [(True, True), (False, True)]
+
+
+def test_self_snapshot_conflict_retries_only_get(monkeypatch):
+    from contextlib import nullcontext
+    from urllib.error import HTTPError
+
+    requests = []
+    task = {"api_key": "example", "platform": "https://pool.invalid"}
+
+    def get(req, timeout):
+        requests.append((req.get_method(), req.selector))
+        if len(requests) == 1 or req.selector != core.SELF:
+            raise HTTPError(req.full_url, 409, "conflict", {}, None)
+        return nullcontext(SimpleNamespace(status=200, read=lambda limit: b"ok"))
+
+    monkeypatch.setattr(core.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=get))
+    monkeypatch.setattr(core.time, "sleep", lambda _: None)
+    assert core.pool_fetch(task, core.SELF) == b"ok"
+    with pytest.raises(HTTPError):
+        core.pool_fetch(task, core.RELEASE_MANIFEST)
+    assert requests == [("GET", core.SELF), ("GET", core.SELF), ("GET", core.RELEASE_MANIFEST)]
+
+
+@pytest.mark.parametrize("mode", ["lost_before", "lost_after", "mismatched"])
+def test_unconfirmed_rotation_never_republished_at_shutdown(tmp_path, monkeypatch, mode):
+    sdk, opts, task, source, _ = setup_fixture(tmp_path, monkeypatch, 1)
+    original = ags.SandboxSlot.exchange
+    closes = []
+
+    def one(runtime, out, n, raw):
+        return {"line": n, "id": json.loads(raw)["id"], "ok": False, "sent": True,
+                "error": core.CAPACITY, "account_issue": core.CAPACITY}
+
+    def exchange(slot, request, timeout):
+        if request["op"] != slots.CLOSE:
+            return original(slot, request, timeout)
+        closes.append(request["abnormal"])
+        if mode == "lost_before":
+            raise OSError
+        reply = original(slot, request, timeout)
+        if mode == "lost_after":
+            raise OSError
+        reply["audit"]["device_tag"] = "different"
+        return reply
+
+    monkeypatch.setattr(core, "one", one)
+    monkeypatch.setattr(ags.SandboxSlot, "exchange", exchange)
+    report = ags.run_batch(sdk, opts, task, source, tmp_path / "out", [1], *ags.inspect_input(source))
+    assert closes == [True]
+    assert not report["released"] and report["final_release"]["unconfirmed_slots"] == [1]
+    assert report["final_release"]["slots"] == 0
+    assert all(box.killed for box in sdk.boxes.values())
+
+
+def test_disabled_slot_still_closes_after_drain(tmp_path, monkeypatch):
+    sdk, opts, task, source, state = setup_fixture(tmp_path, monkeypatch, 2)
+    together = threading.Barrier(2, timeout=5)
+    original = ags.SandboxSlot.exchange
+    overlapped = threading.Event()
+
+    def exchange(slot, request, timeout):
+        reply = original(slot, request, timeout)
+        if request["op"] == slots.ROW and request["number"] == 2:
+            until = time.monotonic() + 3
+            while not slot.draining and time.monotonic() < until:
+                time.sleep(0.005)
+            if slot.draining:
+                overlapped.set()
+            raise OSError("lost reply")
+        return reply
+
+    def one(runtime, out, n, raw):
+        together.wait()
+        if n == 1:
+            return {"line": n, "id": json.loads(raw)["id"], "ok": False, "sent": True,
+                    "error": core.CAPACITY, "account_issue": core.CAPACITY}
+        return {"line": n, "id": json.loads(raw)["id"], "ok": True, "sent": True, "answer": "ok"}
+
+    monkeypatch.setattr(core, "one", one)
+    monkeypatch.setattr(ags.SandboxSlot, "exchange", exchange)
+    report = ags.run_batch(sdk, opts, task, source, tmp_path / "out", [1], *ags.inspect_input(source))
+    assert overlapped.is_set() and report["released"] and not state.active
+    assert state.released == [("1", True)]
+
+
+@pytest.mark.parametrize("started", [0, 1])
+def test_thread_failure_falls_back_only_for_unstarted_slots(tmp_path, monkeypatch, started):
+    sdk, opts, task, source, state = setup_fixture(tmp_path, monkeypatch, 3)
+
+    class LimitedExecutor(ags.ThreadPoolExecutor):
+        submitted = 0
+
+        def submit(self, fn, *args, **kwargs):
+            if fn.__name__ == "release":
+                if self.submitted >= started:
+                    raise RuntimeError("thread creation failed")
+                self.submitted += 1
+            return super().submit(fn, *args, **kwargs)
+
+    def one(runtime, out, n, raw):
+        return {"line": n, "id": json.loads(raw)["id"], "ok": True, "answer": "ok"}
+
+    monkeypatch.setattr(ags, "ThreadPoolExecutor", LimitedExecutor)
+    monkeypatch.setattr(core, "one", one)
+    report = ags.run_batch(sdk, opts, task, source, tmp_path / "out", [3], *ags.inspect_input(source))
+    assert report["released"] and not state.active
+    assert len(state.released) == len(set(state.released)) == 3
+    assert all(box.killed for box in sdk.boxes.values())

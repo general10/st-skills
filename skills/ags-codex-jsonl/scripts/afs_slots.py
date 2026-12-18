@@ -174,18 +174,32 @@ class AccountSlot(core.ManagedWorker):
             self.release_current(abnormal)
 
     def release_current(self, abnormal):
-        """Release under the existing acquisition or retirement lock."""
+        """Caller holds the batch lock during rotation, or only this drained slot at shutdown."""
         lease = self.current
         tag = lease["account_tag"]
         if not self.exclusive(snapshot(self.task).get(tag)):
             self.disabled = True
             raise RuntimeError("Ownership changed before release")
-        reply = self.exchange({"op": CLOSE, "abnormal": abnormal}, 160)
+        # Consume the lease before publishing CLOSE. A lost rotation receipt
+        # must not schedule a second release during final cleanup.
         self.current = None
-        lease.update(reply["audit"])
-        if not lease.get("released") or tag in snapshot(self.task):
+        try:
+            reply = self.exchange({"op": CLOSE, "abnormal": abnormal}, 160)
+            receipt = reply["audit"]
+            if (
+                reply.get("error")
+                or not isinstance(receipt, dict)
+                or receipt.get("account_tag") != tag
+                or receipt.get("device_tag") != lease["device_tag"]
+            ):
+                raise RuntimeError("Unexpected release receipt")
+            lease.update(receipt)
+            if receipt.get("released") is not True or tag in snapshot(self.task):
+                raise RuntimeError("Unconfirmed release")
+        except Exception as exc:
+            self.audit["release_error"] = type(exc).__name__
             self.disabled = True
-            raise RuntimeError("Unconfirmed release")
+            raise
 
     def materialize(self, reply, number, output, account_tag):
         answer = reply["result"]

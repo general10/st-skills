@@ -7,8 +7,8 @@ JSONL_PATH = ""        # 例如 /data/questions.jsonl 或 ./questions.jsonl
 
 # 可选。默认 1 个沙盒 × 5 个账号 × 5 个会话。
 SANDBOXES = 1
-SLOTS = 5
-SLOT_MAX_SESSIONS = 5
+SLOTS = 5               # 可超过 5。多沙盒也可按顺序填写数组，例如 SANDBOXES = 2 时填 [8, 3]。
+SLOT_MAX_SESSIONS = 5   # 每个账号允许 1 至 5 个并发会话。
 SLOT_PORT_BASE = 18100
 PROXY_MODE = "relay"
 SANDBOX_TIMEOUT = 86400

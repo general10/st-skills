@@ -36,7 +36,7 @@ TOKEN_FIELDS = {
     "outputTokens": "output_tokens",
     "reasoningOutputTokens": "reasoning_output_tokens",
 }
-DEFAULT_SLOT_MAX_SESSIONS = 5
+MAX_SESSIONS_PER_ACCOUNT = 5
 CAPACITY: Literal["capacity"] = "capacity"
 MAX_CAPACITY_RETRIES = 10
 MAX_SLOT_REPLACEMENTS = 10
@@ -98,9 +98,13 @@ def pool_fetch(task, path, *, limit=2 * 1024 * 1024, device_token=None):
                     raise ValueError("Unexpected platform status")
                 return response.read(limit)
         except OSError as exc:
-            if attempt == 2 or getattr(exc, "code", 500) < 500:
+            status = getattr(exc, "code", HTTPStatus.INTERNAL_SERVER_ERROR)
+            # A sibling release can invalidate the self-service read snapshot.
+            # Retry only this GET, never the device release itself.
+            changed = path == SELF and status == HTTPStatus.CONFLICT
+            if attempt == 2 or (status < 500 and not changed):
                 raise
-            time.sleep(SERVICE_RETRY_SECONDS if getattr(exc, "code", None) == HTTPStatus.SERVICE_UNAVAILABLE else 2)
+            time.sleep(SERVICE_RETRY_SECONDS if status == HTTPStatus.SERVICE_UNAVAILABLE else 2)
     raise OSError("Pool unavailable")
 
 
@@ -1061,10 +1065,10 @@ def attempt_row(task, output, number, line, worker=None):
 
 
 def session_limit(options, override=None):
-    """One managed device per slot, or one shared device in legacy mode."""
-    limit = options.get("slot_max_sessions", DEFAULT_SLOT_MAX_SESSIONS) if override is None else override
-    if type(limit) is not int or limit < 1:
-        raise ValueError("Session limit must be a positive integer")
+    """Bound live sessions per account, independently of the number of slots."""
+    limit = options.get("slot_max_sessions", MAX_SESSIONS_PER_ACCOUNT) if override is None else override
+    if type(limit) is not int or not 1 <= limit <= MAX_SESSIONS_PER_ACCOUNT:
+        raise ValueError(f"SLOT_MAX_SESSIONS must be an integer from 1 to {MAX_SESSIONS_PER_ACCOUNT}")
     return limit
 
 
