@@ -13,8 +13,7 @@ import tempfile
 import threading
 import time
 import urllib.request
-from collections import Counter, deque
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from collections import Counter
 from contextlib import contextmanager, suppress
 from http import HTTPStatus
 from pathlib import Path
@@ -44,6 +43,9 @@ MAX_SLOT_REPLACEMENTS = 10
 NonRetryableError = Literal["unauthorized", "usageLimitExceeded", "badRequest"]
 NON_RETRYABLE_ERRORS = frozenset(get_args(NonRetryableError))
 SLOT_UNCONFIRMED: Literal["slot_unconfirmed"] = "slot_unconfirmed"
+DEFERRED = "queue_deferred"
+INPUT_REJECTED = "input_rejected"
+PICKUP = "result_token"
 SELF = "/api/codex-managed/self"
 DEVICE_HEAD = "/api/codex-managed/device/auth/head"
 INACTIVE_SETUP = "verified_inactive_setup"
@@ -756,6 +758,8 @@ def replacement_limit(task):
 
 
 def account_failure(result, strikes):
+    if result.get("ok"):
+        return None, 0
     reason = result.get("account_issue")
     if capacity_failure(result):
         return CAPACITY, 0
@@ -763,8 +767,6 @@ def account_failure(result, strikes):
         return None, 0
     if reason and reason != TRANSPORT:
         return reason, 0
-    if result.get("ok"):
-        return None, 0
     if reason == TRANSPORT or (
         result.get("sent")
         and result.get("error") in ("TimeoutError", "EOFError", "BrokenPipeError", "missing_answer")
@@ -1016,7 +1018,7 @@ def attach_identity(result, line):
     # A slot can time out or stop before the CLI receives the question.
     if "id" not in result:
         with suppress(ValueError, AttributeError):
-            row = json.loads(line)
+            row = line if isinstance(line, dict) else json.loads(line)
             result.update(id=row.get("id"), type=row.get("type"))
     return result
 
@@ -1034,7 +1036,7 @@ def attempt_row(task, output, number, line, worker=None):
             previous is not None
             and result.get("sent") is False
             and not result.get("thread_id")
-            and result.get("error") in (NO_SLOT, "TimeoutError")
+            and result.get("error") in (NO_SLOT, "TimeoutError", DEFERRED, INPUT_REJECTED)
         ):
             return previous
         attach_identity(result, line)
@@ -1045,6 +1047,8 @@ def attempt_row(task, output, number, line, worker=None):
         if (
             result["ok"]
             or (worker and worker.disabled)
+            or result.get("answer")
+            or (result.get("sent") is not False and not capacity_rejection(result))
             or (capacity_rejection(result) and not result.get("replacement_allowed"))
             or (result.get("error") not in INCOMPLETE and not result.get("replacement_allowed"))
             or result.get("images")
@@ -1062,77 +1066,6 @@ def session_limit(options, override=None):
     if type(limit) is not int or limit < 1:
         raise ValueError("Session limit must be a positive integer")
     return limit
-
-
-def records(task, path, output, selected=None, *, on_complete=None, admissions=None):
-    # Bound submissions, too. Queuing the whole input keeps all base64 payloads alive.
-    workers = task.get("workers", [None])
-    per_device = session_limit(task)
-    limit = max(1, (admissions.capacity if admissions is not None else len(workers)) * per_device)
-    active = Counter()
-    pending = {}
-    next_index = 0
-    with (
-        tempfile.TemporaryDirectory(prefix="batch-order-") as folder,
-        path.open("rb") as stream,
-        ThreadPoolExecutor(max_workers=limit) as pool,
-    ):
-        # Retain out-of-order answers in private temporary files. A slow earlier
-        # turn must not block submission to the remaining free slots.
-        spool = Path(folder)
-        rows = enumerate(
-            (
-                (n, line)
-                for n, line in enumerate(stream, 1)
-                if line.strip() and (selected is None or n in selected)
-            )
-        )
-        queued = next(rows, None)
-        while True:
-            changed = None
-            if admissions is not None:
-                workers, changed = admissions.ready_state()
-            # Give each device one row before filling its next position. Rebuild
-            # capacity after completions so a disabled slot leaves no stale tickets.
-            idle = deque(workers)
-            while idle and queued is not None:
-                worker = idle.popleft()
-                if active[worker] >= per_device:
-                    continue
-                if worker is not None and (worker.disabled or getattr(worker, "draining", False)):
-                    continue
-                index, (number, line) = queued
-                pending[pool.submit(attempt_row, task, output, number, line, worker)] = (index, worker)
-                queued = next(rows, None)
-                active[worker] += 1
-                if active[worker] < per_device:
-                    idle.append(worker)
-            if not pending and (changed is None or queued is None):
-                # No consumer left: preserve explicit unsent rows, never reuse an
-                # uncertain assignment or silently execute as the coordinator.
-                while queued is not None:
-                    _, (number, line) = queued
-                    record = {"line": number, "ok": False, "sent": False, "error": NO_SLOT}
-                    attach_identity(record, line)
-                    if on_complete is not None:
-                        on_complete(record)
-                    yield record
-                    queued = next(rows, None)
-                break
-            wait_for = (*pending, changed) if changed is not None and queued is not None else pending
-            done, _ = wait(wait_for, return_when=FIRST_COMPLETED)
-            done.discard(changed)
-            for future in done:
-                index, worker = pending.pop(future)
-                result = future.result()
-                if on_complete is not None:
-                    on_complete(result)
-                (spool / str(index)).write_bytes(json.dumps(result).encode())
-                active[worker] -= 1
-            while (current := spool / str(next_index)).exists():
-                yield json.loads(current.read_bytes())
-                current.unlink()
-                next_index += 1
 
 
 def answer_file(root, result):
@@ -1263,8 +1196,8 @@ class ManagedWorker:
         )
 
     def failure_reason(self, result):
-        reason, self.strikes = account_failure(result, self.strikes)
-        return reason
+        # Use the sandbox's completion order, independent of download latency.
+        return result.pop("_pause_reason", None)
 
     def begin(self):
         with self.condition:
@@ -1295,7 +1228,8 @@ class ManagedWorker:
                 self.disabled = True
                 self.condition.notify_all()
                 return
-            self.audit["attempts"] += 1
+            if result.get("error") not in (DEFERRED, INPUT_REJECTED):
+                self.audit["attempts"] += 1
             reason = self.failure_reason(result)
             if reason:
                 lease.setdefault("reason", reason)

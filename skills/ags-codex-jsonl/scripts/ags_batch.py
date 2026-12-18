@@ -14,8 +14,8 @@ import tempfile
 import threading
 import time
 import tomllib
-from collections import Counter, deque
-from concurrent.futures import Future, ThreadPoolExecutor
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -29,6 +29,7 @@ import afs_runtime as programs
 import afs_sessions as core
 import afs_slots as slots
 import ags_agent as agent
+import ags_pipeline as pipeline
 
 HERE = Path(__file__).resolve().parent
 SETTINGS = Path.home() / ".config" / "ags-codex-jsonl"
@@ -56,6 +57,7 @@ CONFIG_KEYS = frozenset((*REQUIRED, *NUMERIC, *OPTIONAL))
 SDK_TIMEOUT = 90
 MAX_INSTALL_SECONDS = 1800
 MAX_INITIALIZATION_RETRIES = 10
+PARALLEL_INSTALLERS = 4
 INITIALIZATION_RETRIES = "initialization_retries"
 TIMING = "timing"
 QUOTA_USAGE = "weekly_quota_usage"
@@ -343,6 +345,8 @@ class Remote:
         self.connect_lock = threading.Lock()
         self.traffic_baseline = None
         self.shared = {}
+        self.shared_lock = threading.Lock()
+        self.depot = None
 
     def measure_traffic(self, *, baseline=False):
         result = self.box.commands.run(
@@ -380,17 +384,21 @@ class Remote:
             raise TypeError("Invalid sandbox response")
         return response
 
-    def download(self, path, user, timeout):
+    def download(self, path, user, timeout, *, alternate=None):
         end = time.monotonic() + timeout
         errors = 0
         while time.monotonic() < end:
             try:
                 if self.box.files.exists(path, user=user, request_timeout=SDK_TIMEOUT):
                     return self.read_reply(path, user)
+                if alternate and self.box.files.exists(alternate, user=user, request_timeout=SDK_TIMEOUT):
+                    return None  # Full result exists. Leave its transfer to the download pool.
                 errors = 0
             except Exception as exc:
                 errors += 1
                 if errors > 2:
+                    if alternate and self.box.files.exists(alternate, user=user, request_timeout=SDK_TIMEOUT):
+                        return None
                     raise OSError("Cannot recover the original reply") from exc
                 with suppress(Exception):
                     self.reconnect()
@@ -419,13 +427,16 @@ class SandboxSlot(slots.AccountSlot):
         self.process = None
         self.agent_ready = False
         self.retry_at = 0
+        self.epoch = None
 
     def setup(self):
-        # A different slot may have published programs during the wait.
+        # Capture one consistent view across concurrent installers.
+        with self.remote.shared_lock:
+            shared = self.remote.shared.copy()
         attempt = self.audit[INITIALIZATION_RETRIES]
         self.staging = {
             kind: f"/opt/ags-{self.task['job']}-{self.number}-{kind}-{attempt}"
-            for kind in programs.COMPONENTS if self.user and kind not in self.remote.shared
+            for kind in programs.COMPONENTS if self.user and kind not in shared
         }
         try:
             if not self.agent_ready:
@@ -482,7 +493,7 @@ class SandboxSlot(slots.AccountSlot):
             user = shlex.quote(self.user)
             staging = " ".join(map(shlex.quote, self.staging.values()))
             box.commands.run(
-                f"set -eu; useradd --create-home --shell /bin/bash {user}; "
+                f"set -eu; useradd --create-home --shell /bin/bash -g {self.remote.depot.group} {user}; "
                 f"install -d -m 700 -o {user} -g $(id -gn {user}) {staging} {directory}",
                 user="root",
                 timeout=45,
@@ -513,8 +524,7 @@ class SandboxSlot(slots.AccountSlot):
             raise MissingDependencies("Sandbox dependencies unavailable")
 
     def publish_programs(self, audit):
-        # acquire() holds the coordinator lock. Seal only known paths, before
-        # this account sees its first question. Never trust agent-supplied paths.
+        # Seal only known paths. Never trust agent-supplied paths.
         ready = {k: v for k, v in self.staging.items() if k in audit.get(programs.STAGED, ())}
         self.staging.clear()
         if not ready:
@@ -527,7 +537,36 @@ class SandboxSlot(slots.AccountSlot):
         except Exception as exc:  # noqa: BLE001 - never expose unsealed paths to other users
             self.audit["publish_error"] = type(exc).__name__
             return
-        self.remote.shared.update(ready)
+        with self.remote.shared_lock:
+            self.remote.shared.update(ready)
+
+    def submit_row(self, number, ref):
+        # The sandbox may have one preceding wave, each with its own full timeout.
+        span = agent.QUEUE_WAVES * self.task.get("row_timeout", 600)
+        return self.exchange(
+            {"op": slots.ROW, "number": number, "input": ref, "epoch": self.epoch},
+            min(span, max(0, self.task["deadline"] - time.time())) + 45,
+        )
+
+    def collect(self, receipt, output):
+        token = receipt[core.PICKUP]
+        path = f"{self.directory}/{token}{agent.RESULT}{agent.RESPONSE}"
+        response = self.remote.download(path, self.user, SDK_TIMEOUT * 3)
+        if (response["epoch"] != receipt["_epoch"] or not response["result"]["ok"]
+                or response["result"].get("id") != receipt.get("id")
+                or ("thread_id" in receipt and response["result"].get("thread_id") != receipt["thread_id"])):
+            raise ValueError("Unexpected detached response")
+        row = self.materialize(response, receipt["line"], output, receipt["account_tag"])
+        row["attempt"] = receipt["attempt"]
+        if "previous" in receipt:
+            row["previous"] = receipt["previous"]
+        return row
+
+    def remove_result(self, token):
+        for suffix in (agent.RESULT, ""):
+            path = f"{self.directory}/{token}{suffix}{agent.RESPONSE}"
+            with suppress(Exception):
+                self.remote.box.files.remove(path, user=self.user, request_timeout=SDK_TIMEOUT)
 
     def exchange(self, request, timeout):
         token = uuid4().hex
@@ -535,7 +574,8 @@ class SandboxSlot(slots.AccountSlot):
         if request["op"] == slots.INIT:
             config = {key: val for key, val in request["config"].items() if key != "api_key"}
             if self.user:
-                config[programs.SHARED] = self.remote.shared.copy()
+                with self.remote.shared_lock:
+                    config[programs.SHARED] = self.remote.shared.copy()
                 config[programs.STAGING] = self.staging.copy()
             config.update(
                 port=self.port,
@@ -550,23 +590,47 @@ class SandboxSlot(slots.AccountSlot):
         files = self.remote.box.files
         options = {"user": self.user, "request_timeout": SDK_TIMEOUT}
         try:
-            files.write(stem + ".partial", payload, **options)
+            try:
+                files.write(stem + ".partial", payload, **options)
+            except Exception:
+                # The agent cannot observe .partial. Until rename is attempted
+                # it is safe to retry this row, without fencing a healthy account.
+                if request["op"] != slots.ROW:
+                    raise
+                with suppress(Exception):
+                    self.remote.reconnect()
+                return {"number": request["number"], core.INPUT_REJECTED: True}
             # Renaming publishes exactly once. If the acknowledgement is lost,
             # reconnect and look for this token's reply, never resend the row.
             try:
                 files.rename(stem + ".partial", stem + agent.REQUEST, **options)
             except Exception:  # noqa: BLE001 - rename may have succeeded, reconnect without submitting twice
-                self.remote.reconnect()
+                with suppress(Exception):
+                    self.remote.reconnect()
             path = stem + agent.RESPONSE
-            response = self.remote.download(path, self.user, timeout)
+            alternate = stem + agent.RESULT + agent.RESPONSE if request["op"] == slots.ROW else None
+            response = self.remote.download(path, self.user, timeout, alternate=alternate)
+            if response is None and alternate:
+                return {"number": request["number"], core.PICKUP: token, "timing": {}, "epoch": request["epoch"]}
+            if request["op"] == slots.INIT and response.get("ready"):
+                self.epoch = token
             if request["op"] == slots.INIT and self.staging:
                 self.publish_programs(response.get("audit", {}))
             if request["op"] == slots.ROW and response.get("number") != request["number"]:
                 raise ValueError("Unexpected response number")
+            if request["op"] == slots.ROW and response.get("stored"):
+                if response.get("epoch") != request["epoch"]:
+                    raise ValueError("Unexpected lease")
+                response[core.PICKUP] = token
+                return response
             with suppress(Exception):
                 self.remote.box.files.remove(path, **options)
             return response
         except Exception as exc:  # noqa: BLE001 - normalize SDK exceptions without authenticated URLs
+            if request["op"] == slots.ROW:
+                self.audit.setdefault("unconfirmed_rows", []).append(
+                    {"line": request["number"], "request_id": token, "error": type(exc).__name__}
+                )
             raise OSError(f"Sandbox transfer failed ({type(exc).__name__})") from None
 
     def close(self):
@@ -582,7 +646,7 @@ class Batch:
         self.boxes, self.channels = {}, {}
         self.capacity = sum(sizes)
         self.ready = []
-        self.ready_change = Future()
+        self.depots = {}
         self.queue_done = threading.Event()
         self.live_quota = {}
         self.baseline = {}
@@ -600,25 +664,7 @@ class Batch:
 
     def ready_state(self):
         with self.state_lock:
-            return tuple(self.ready), self.ready_change
-
-    def publish_readiness(self, slot=None):
-        with self.state_lock:
-            change = self.ready_change
-            if slot is not None:
-                self.ready.append(slot)
-            self.ready_change = Future() if slot is not None else None
-        change.set_result(None)
-
-    def wait_for_first_slot(self, startup):
-        while True:
-            workers, changed = self.ready_state()
-            if workers:
-                return
-            if changed is None:
-                startup.result()
-                raise RuntimeError("No sandbox passed initialization")
-            changed.result()
+            return tuple(self.ready)
 
     def sample_traffic(self, info, remote, *, baseline=False, final=False):
         try:
@@ -648,7 +694,7 @@ class Batch:
                 remote = self.boxes.get(info.get("sandbox_id"))
                 if remote and remote.traffic_baseline is not None:
                     self.sample_traffic(info, remote)
-            for channel in self.ready_state()[0]:
+            for channel in self.ready_state():
                 if stop.is_set():
                     return
                 try:
@@ -708,36 +754,50 @@ class Batch:
                 atomic(self.output / CREATED_IDS, list(self.boxes))
                 self.persist()
             self.sample_traffic(info, remote, baseline=True)
+            depot = pipeline.Depot(remote, self.task["job"], self.sizes[index], SDK_TIMEOUT)
+            remote.depot = depot
+            with self.state_lock:
+                self.depots[index] = depot
             offset = sum(self.sizes[:index])
-            pending = deque(range(1, self.sizes[index] + 1))
-            while pending:
-                n = pending.popleft()
-                slot = self.channels.get(offset + n)
-                if slot is None:
-                    slot = SandboxSlot(
-                        self.task, remote, offset + n, n, self.sizes[index] > 1, self.lock, self.used
-                    )
-                    with self.state_lock:
+
+            def initialize(n):
+                with self.state_lock:
+                    slot = self.channels.get(offset + n)
+                    if slot is None:
+                        slot = SandboxSlot(
+                            self.task, remote, offset + n, n, self.sizes[index] > 1, self.lock, self.used
+                        )
                         self.channels[slot.number] = slot
                         info["slots"].append(slot.audit)
                         if info["stage"] != "ready":
                             info["stage"] = "installing"
                         self.persist()
+                retry = False
                 try:
                     if slot.retry_at and self.queue_done.wait(max(0, slot.retry_at - time.monotonic())):
-                        break
+                        return False
                     slot.setup()
                 except RetryInitialization:
-                    pending.append(n)
-                except Exception as exc:  # noqa: BLE001 - isolate a failed slot and expose only its error type
+                    retry = True
+                except Exception as exc:  # noqa: BLE001 - only persist the diagnostic class
                     slot.disabled = True
                     slot.audit["error"] = type(exc).__name__
                 with self.state_lock:
                     if slot.audit["ready"]:
                         info["stage"] = "ready"
+                        self.ready.append(slot)
                     self.persist()
-                if slot.audit["ready"]:
-                    self.publish_readiness(slot)
+                return retry
+
+            # Seed verified binaries once before starting the other isolated users.
+            retry_first = initialize(1)
+            with ThreadPoolExecutor(max_workers=min(self.sizes[index], PARALLEL_INSTALLERS)) as pool:
+                pending = list(range(2, self.sizes[index] + 1))
+                retries = [n for n, retry in zip(pending, pool.map(initialize, pending), strict=True) if retry]
+                if retry_first:
+                    retries.append(1)
+                while retries and not self.queue_done.is_set():
+                    retries = [n for n, retry in zip(retries, pool.map(initialize, retries), strict=True) if retry]
             info["stage"] = "ready" if any(s["ready"] for s in info["slots"]) else "failed"
         except Exception as exc:  # noqa: BLE001 - record partial startup failures while other sandboxes run
             info.update(stage="failed", error=type(exc).__name__)
@@ -745,20 +805,17 @@ class Batch:
             self.persist()
 
     def start(self):
-        try:
-            # Keep only job-local tags and binding metadata. Pre-existing accounts
-            # are ineligible for work or release, including on setup failure.
-            initial = slots.snapshot(self.task, self.capacity)
-            self.baseline = {
-                tag: (row.get("binding_epoch"), row["device_count"]) for tag, row in initial.items()
-            }
-            self.task[core.PROTECTED_ACCOUNTS] = tuple(self.baseline)
-            atomic(self.output / CREATED_IDS, [])
-            self.persist()
-            with ThreadPoolExecutor(max_workers=len(self.sizes)) as pool:
-                list(pool.map(self.open_box, range(len(self.sizes))))
-        finally:
-            self.publish_readiness()
+        # Keep only job-local tags and binding metadata. Pre-existing accounts
+        # are ineligible for work or release, including on setup failure.
+        initial = slots.snapshot(self.task, self.capacity)
+        self.baseline = {
+            tag: (row.get("binding_epoch"), row["device_count"]) for tag, row in initial.items()
+        }
+        self.task[core.PROTECTED_ACCOUNTS] = tuple(self.baseline)
+        atomic(self.output / CREATED_IDS, [])
+        self.persist()
+        with ThreadPoolExecutor(max_workers=len(self.sizes)) as pool:
+            list(pool.map(self.open_box, range(len(self.sizes))))
 
     def close(self):
         for slot in list(self.channels.values()):
@@ -798,7 +855,7 @@ class Batch:
 
 
 def run_batch(sdk, opts, task, source, output, sizes, expected, digest):
-    """Save every returned row locally before the queue can refill that position."""
+    """Overlap staging and result collection with bounded remote inference."""
     timing = BatchTiming()
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     for name in (core.BY_ID, RECEIPTS):
@@ -833,20 +890,22 @@ def run_batch(sdk, opts, task, source, output, sizes, expected, digest):
     sampler = None
 
     def update_capacity():
-        workers, _ = batch.ready_state()
+        workers = batch.ready_state()
         summary["ready_slots"] = len(workers)
         summary["sandbox_ids"] = sorted({worker.remote.id for worker in workers})
         summary["slots"] = len(workers)
         summary[core.TOTAL_MAX_SESSIONS_FIELD] = len(workers) * per_slot
 
-    def dispatch(startup):
+    def first_ready():
         nonlocal sampler
-        batch.wait_for_first_slot(startup)
         update_capacity()
         batch.persist_traffic()
         batch.persist_quota()
         sampler = threading.Thread(target=batch.poll_usage, args=(stop_sampling,), daemon=True)
         sampler.start()
+
+    def dispatch(startup):
+        summary[pipeline.PIPELINE] = {}
         with (output / core.RESULTS).open("xb") as log:
 
             def commit(row):
@@ -868,8 +927,7 @@ def run_batch(sdk, opts, task, source, output, sizes, expected, digest):
                 atomic(output / core.MANIFEST, summary)
                 print(f"Saved {summary['rows']}/{expected} (line {row['line']})", flush=True)
 
-            for _ in core.records(task, source, output, on_complete=commit, admissions=batch):
-                pass
+            pipeline.run(batch, startup, source, digest, commit, first_ready, summary[pipeline.PIPELINE])
 
     try:
         # Keep startup in scope until it has stopped, including when dispatch

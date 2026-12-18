@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
@@ -26,6 +28,10 @@ import afs_slots as slots
 POOL_ENV = "CODEX_PERSONAL_KEY"
 REQUEST = ".request"
 RESPONSE = ".response"
+RESULT = ".result"
+MAX_INPUT_BLOCK = 512 * 1024
+QUEUE_WAVES = 2
+INBOX_SUFFIX = "-inputs"
 READY = "ready"
 POLL_INTERVAL = 0.25
 DEPENDENCIES = ("bash", "python3", "curl", "tar", "gzip", "install")
@@ -45,8 +51,66 @@ def reply(folder, token, record):
     temp.replace(folder / (token + RESPONSE))
 
 
-def respond(folder, token, runtime, request):
-    reply(folder, token, slots.answer_row(runtime, request))
+def inbox(job):
+    return f"ags-{job}{INBOX_SUFFIX}"
+
+
+def read_input(folder, job, ref):
+    """Only an authorized ticket can turn otherwise inert blocks into a row."""
+    token = ref["token"]
+    if not re.fullmatch("[a-f0-9]{32}", token) or not re.fullmatch("[a-f0-9]{1,32}", job):
+        raise ValueError("Invalid input handle")
+    root = folder.parent / inbox(job)
+    compressed = b"".join((root / f"{token}.{n}").read_bytes() for n in range(ref["blocks"]))
+    if hashlib.sha256(compressed).hexdigest() != ref["sha256"]:
+        raise ValueError("Bad input digest")
+    return gzip.decompress(compressed)
+
+
+class SessionQueue:
+    """One epoch per successful INIT. Never start queued work on a draining lease."""
+
+    def __init__(self, folder, runtime, epoch, limit, stack):
+        self.folder, self.runtime, self.epoch = folder, runtime, epoch
+        self.lock = threading.Lock()
+        self.paused = False
+        self.strikes = 0
+        self.pool = stack.enter_context(ThreadPoolExecutor(max_workers=limit))
+
+    def respond(self, token, request):
+        n = request["number"]
+        with self.lock:
+            if self.paused or request["epoch"] != self.epoch:
+                reply(self.folder, token, {"number": n, "deferred": True})
+                return
+        try:
+            raw = read_input(self.folder, self.runtime["job"], request["input"])
+        except (OSError, EOFError, KeyError, ValueError, zlib.error):
+            reply(self.folder, token, {"number": n, core.INPUT_REJECTED: True})
+            return
+        with self.lock:
+            if self.paused:
+                reply(self.folder, token, {"number": n, "deferred": True})
+                return
+        response = slots.answer_row(self.runtime, n, raw)
+        result = response.get("result")
+        with self.lock:
+            if result is None:
+                self.paused = True
+            else:
+                reason, self.strikes = core.account_failure(result, self.strikes)
+                response["pause_reason"] = reason
+                if reason:
+                    self.paused = True
+        if result and result["ok"]:
+            # Only this small receipt is on the coordinator's dispatch path.
+            # The full immutable response is collected independently by token.
+            response["epoch"] = self.epoch
+            reply(self.folder, token + RESULT, response)
+            timing = {k: result[k] for k in ("thread_id", "started", "finished", "sent", "model",
+                                             "response_model", core.TOKEN_USAGE) if k in result}
+            response = {"number": n, "stored": True, "epoch": self.epoch, "timing": timing}
+        reply(self.folder, token, response)
 
 
 def preflight(task):
@@ -230,7 +294,8 @@ def serve(folder, personal_key, expires):
     audit = {}
     with ExitStack() as owned:
         while time.time() < expires:
-            source = next(folder.glob("*" + REQUEST), None)
+            # Do not let a slow, older ticket starve behind a steady flow of arrivals.
+            source = min(folder.glob("*" + REQUEST), key=lambda path: path.stat().st_mtime_ns, default=None)
             if source is None:
                 time.sleep(POLL_INTERVAL)
                 continue
@@ -253,10 +318,10 @@ def serve(folder, personal_key, expires):
                     audit.clear()
                     runtime = owned.enter_context(core.device(task, audit))
                     owned.enter_context(track_weekly_quota(folder, runtime, audit))
-                    workers = owned.enter_context(ThreadPoolExecutor(max_workers=core.session_limit(task)))
+                    queue = SessionQueue(folder, runtime, token, core.session_limit(task), owned)
                     reply(folder, token, {"ready": True, "audit": audit})
                 elif action == slots.ROW and runtime is not None:
-                    workers.submit(respond, folder, token, runtime, message)
+                    queue.pool.submit(queue.respond, token, message)
                 elif action == slots.CLOSE and runtime is not None:
                     # The local owner has checked the binding. device() checks
                     # it again at exit. Workers drain before credentials go away.

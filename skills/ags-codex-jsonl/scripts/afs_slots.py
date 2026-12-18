@@ -30,11 +30,10 @@ def check_options(task):
     core.replacement_limit(task)
 
 
-def answer_row(runtime, message):
-    number = message["number"]
+def answer_row(runtime, number, raw):
     try:
         with tempfile.TemporaryDirectory() as folder:
-            result = core.one(runtime, Path(folder), number, base64.b64decode(message["raw"], validate=True))
+            result = core.one(runtime, Path(folder), number, raw)
             check_failed_session(runtime, result)
             images = [
                 base64.b64encode((Path(folder) / img["path"]).read_bytes()).decode()
@@ -124,29 +123,30 @@ class AccountSlot(core.ManagedWorker):
         # No model work took place on an unactivated device. A single-account
         # pool may return it again, but an already-used upstream stays fenced.
         if not lease.get(core.INACTIVE_SETUP) or lease.get("abnormal"):
-            self.used.add(lease["upstream_tag"])
+            with self.lock:
+                self.used.add(lease["upstream_tag"])
         return True
 
     def acquire(self):
-        with self.lock:
-            if time.time() >= self.task["deadline"]:
-                raise TimeoutError
-            config = {
-                k: self.task[k]
-                for k in (
-                    "platform", "api_key", "job", "deadline", "model", "row_timeout", "proxy_mode",
-                    core.PROTECTED_ACCOUNTS,
-                )
-                if k in self.task
-            }
-            while True:
-                reply = self.exchange(
-                    {"op": INIT, "config": config}, self.task["deadline"] - time.time() + 120
-                )
-                lease = reply["audit"]
-                self.audit["leases"].append(lease)
-                claims = sum(not item.get(core.SETUP_UNBOUND) for item in self.audit["leases"])
-                self.audit["replacements"] = max(0, claims - 1)
+        if time.time() >= self.task["deadline"]:
+            raise TimeoutError
+        config = {
+            k: self.task[k]
+            for k in (
+                "platform", "api_key", "job", "deadline", "model", "row_timeout", "proxy_mode",
+                core.PROTECTED_ACCOUNTS,
+            )
+            if k in self.task
+        }
+        while True:
+            reply = self.exchange(
+                {"op": INIT, "config": config}, self.task["deadline"] - time.time() + 120
+            )
+            lease = reply["audit"]
+            self.audit["leases"].append(lease)
+            claims = sum(not item.get(core.SETUP_UNBOUND) for item in self.audit["leases"])
+            self.audit["replacements"] = max(0, claims - 1)
+            with self.lock:
                 if reply.get("ready"):
                     self.current = lease
                     assigned = snapshot(self.task).get(lease["account_tag"])
@@ -157,8 +157,8 @@ class AccountSlot(core.ManagedWorker):
                         return
                     # An exclusive but duplicate upstream cannot serve work.
                     self.release_current(False)
-                if not self.retry_initialization(lease):
-                    return
+            if not self.retry_initialization(lease):
+                return
 
     def exclusive(self, row):
         return (
@@ -187,6 +187,15 @@ class AccountSlot(core.ManagedWorker):
             self.disabled = True
             raise RuntimeError("Unconfirmed release")
 
+    def materialize(self, reply, number, output, account_tag):
+        answer = reply["result"]
+        if answer["line"] != number or reply["number"] != number:
+            raise ValueError("Mismatched row")
+        answer.update(slot=self.number, account_tag=account_tag, images=[])
+        for data in reply["images"]:
+            core.store_image(output, answer, {"status": "completed", "result": data}, self.task, output)
+        return answer
+
     def attempt(self, task, output, number, line):
         failed = {"line": number, "slot": self.number, "ok": False}
         lease = None
@@ -196,17 +205,19 @@ class AccountSlot(core.ManagedWorker):
             if lease is None:
                 error = "TimeoutError" if time.time() >= task["deadline"] else core.NO_SLOT
                 return {**failed, "sent": False, "error": error}
-            reply = self.exchange(
-                {"op": ROW, "number": number, "raw": base64.b64encode(line).decode()},
-                min(task.get("row_timeout", 600), task["deadline"] - time.time()) + 45,
-            )
-            answer = reply["result"]
-            if answer["line"] != number:
-                raise ValueError("Mismatched row")
-            answer.update(slot=self.number, account_tag=lease["account_tag"], images=[])
-            for data in reply["images"]:
-                core.store_image(output, answer, {"status": "completed", "result": data}, task, output)
-            result = answer
+            reply = self.submit_row(number, line["input"])
+            if reply.get("deferred") or reply.get(core.INPUT_REJECTED):
+                error = core.DEFERRED if reply.get("deferred") else core.INPUT_REJECTED
+                result = {**failed, "error": error, "sent": False}
+            elif core.PICKUP in reply:
+                result = {
+                    **reply["timing"],
+                    "line": number, "ok": True, "slot": self.number, "account_tag": lease["account_tag"],
+                    core.PICKUP: reply[core.PICKUP], "_epoch": reply["epoch"],
+                }
+            else:
+                materialized = self.materialize(reply, number, output, lease["account_tag"])
+                result = {**materialized, "_pause_reason": reply["pause_reason"]}
         except (KeyError, OSError, ValueError, EOFError, RuntimeError, subprocess.SubprocessError) as exc:
             with self.condition:
                 self.disabled = True

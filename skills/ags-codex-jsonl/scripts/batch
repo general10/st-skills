@@ -4,7 +4,7 @@ umask 077
 here="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 script="$here/ags_batch.py"
 requirements="$here/requirements-ags.txt"
-for file in "$script" "$requirements" "$here"/{ags_agent,afs_runtime,afs_sessions,afs_slots}.py; do
+for file in "$script" "$requirements" "$here"/{ags_pipeline,ags_agent,afs_runtime,afs_sessions,afs_slots}.py; do
     [[ -r "$file" ]] || { echo 'Skill 文件不完整，请重新安装 ags-codex-jsonl。' >&2; exit 2; }
 done
 

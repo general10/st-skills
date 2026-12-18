@@ -187,6 +187,19 @@ class FakeBox:
 
     def run(self, cmd, **opts):
         assert "synthetic-pool" not in cmd and "synthetic-ags" not in cmd
+        if cmd.startswith(("groupadd ", "mkdir -m 700 ")):
+            folder = Path(cmd.split()[-1]).name
+            self.files.auth[folder] = opts.get("user")
+            (self.files.root / folder).mkdir()
+            return
+        if cmd.startswith("chgrp "):
+            assert opts["user"] == "root" and "chmod 0440" in cmd
+            return
+        if cmd.startswith("rm -f -- "):
+            pattern = Path(cmd.split()[-1])
+            for chunk in (self.files.root / pattern.parent.name).glob(pattern.name):
+                chunk.unlink(missing_ok=True)
+            return
         if "chown -hR" in cmd:
             assert opts["user"] == "root" and "chmod -R a=rX" in cmd
             self.published.append(cmd)
@@ -441,11 +454,6 @@ def test_one_box_abnormal_replacement_and_incremental_download(tmp_path, monkeyp
         state.invocations.append(n)
         denied = len(state.invocations) == 1
         t = time.time()
-        if n == 2:
-            deadline = time.time() + 5
-            while not (output / core.BY_ID / "item_1.json").exists() and time.time() < deadline:
-                time.sleep(0.03)
-            assert (output / core.BY_ID / "item_1.json").exists()
         return {
             "line": n,
             "id": json.loads(raw)["id"],
@@ -467,7 +475,12 @@ def test_one_box_abnormal_replacement_and_incremental_download(tmp_path, monkeyp
     monkeypatch.setattr(core, "device", lambda t, a: first({**t, "slot_max_sessions": 5}, a))
     result = ags.run_batch(sdk, opts, task, source, output, [1], *ags.inspect_input(source))
     assert result["failed"] == 0 and result["released"] and result["replacements"] == 1
-    assert state.invocations == [1, 1, 2]
+    # Preloaded rows are independent. Whichever one arrived first was
+    # rejected before generation. Both must finish on the replacement.
+    assert len(state.invocations) == 3 and sorted(state.invocations[1:]) == [1, 2]
+    assert len(list((output / core.BY_ID).glob("*.json"))) == 2
+    recovered = json.loads((output / ags.RECEIPTS / f"{state.invocations[0]:09d}.json").read_text())
+    assert recovered["previous"]["error"] == core.CAPACITY and recovered["attempt"] == 2
     assert state.released == [("1", True), ("2", False)]
     assert next(iter(sdk.boxes.values())).users == {None}
     assert result["model_usage"]["by_model"] == {"fixture": {"total_tokens": 33}}
@@ -874,3 +887,251 @@ def test_inactive_provisioning_requires_device_proof_and_confirmed_release(tmp_p
     else:
         assert "release" not in calls and "retry" not in calls
     assert all(b"device-proof" not in p.read_bytes() for p in output.rglob("*") if p.is_file())
+
+
+def test_bounded_prefetch_and_slow_collection_leave_model_slots_free(tmp_path, monkeypatch):
+    """No result can download until all three waves of real agent tasks have started."""
+    total, limit = 75, 25
+    sdk, opts, task, source, state = setup_fixture(tmp_path, monkeypatch, total)
+    staged = threading.Event()
+    all_started = threading.Event()
+    parallel_initialization = threading.Barrier(4, timeout=5)
+    saturated = threading.Barrier(limit, timeout=7)
+    setup = ags.SandboxSlot.setup
+    write, read = Files.write, Files.read
+    sent, held = set(), []
+    lock = threading.Lock()
+
+    def stage_first(slot):
+        if slot.number == 1:
+            assert staged.wait(4), "Preload must run before the first installer completes"
+        else:
+            parallel_initialization.wait()
+        setup(slot)
+
+    def upload(files, path, data, **opts):
+        if agent.INBOX_SUFFIX in path:
+            with lock:
+                sent.add(path)
+                if len(sent) == total:
+                    staged.set()
+        return write(files, path, data, **opts)
+
+    def collect(files, path, **opts):
+        if path.endswith(agent.RESULT + agent.RESPONSE):
+            held.append(len(state.invocations))
+            assert all_started.wait(7), "Downloading an answer consumed a model slot"
+        return read(files, path, **opts)
+
+    def one(runtime, out, n, raw):
+        start = time.time()
+        with lock:
+            state.invocations.append(n)
+            count = len(state.invocations)
+            if count == total:
+                all_started.set()
+        if count <= limit:
+            saturated.wait()
+        time.sleep(0.02)
+        return {"line": n, "id": json.loads(raw)["id"], "ok": True, "sent": True,
+                "answer": "ok", "thread_id": str(n), "started": start, "finished": time.time()}
+
+    monkeypatch.setattr(ags.SandboxSlot, "setup", stage_first)
+    monkeypatch.setattr(Files, "write", upload)
+    monkeypatch.setattr(Files, "read", collect)
+    monkeypatch.setattr(core, "one", one)
+    output = tmp_path / "out"
+    report = ags.run_batch(sdk, opts, task, source, output, [5], *ags.inspect_input(source))
+    assert report["released"] and report["failed"] == report["pending"] == 0
+    assert report["peak"] == limit and report["threads"] == total
+    assert set(report["slot_peaks"].values()) == {5}
+    assert report["pipeline"]["prefetched_before_ready"] > 0
+    assert report["pipeline"]["peak_pending_downloads"] >= limit
+    assert min(held) < total
+    assert sorted(state.invocations) == list(range(1, total + 1))
+    assert len(list((output / core.BY_ID).glob("*.json"))) == total
+    assert not list((next(iter(sdk.boxes.values())).files.root / agent.inbox(task["job"])).iterdir())
+
+
+@pytest.mark.parametrize("mode", ["timeout", "corrupt", "lost_receipt", "lost_body", "permanent_upload"])
+def test_prefetch_faults_do_not_replay_model_or_disable_an_unrelated_row(tmp_path, monkeypatch, mode):
+    import base64
+    import random
+
+    sdk, opts, task, source, state = setup_fixture(tmp_path, monkeypatch, 2)
+    original = base64.b64encode(random.Random(1).randbytes(600_000)).decode()
+    source.write_text(json.dumps({"id": "large", "request": {"prompt": original}}) + '\n\n'
+                      + json.dumps({"id": "small", "request": {"prompt": "tiny"}}) + '\n')
+    write, read = Files.write, Files.read
+    errors = []
+    sizes = []
+
+    def upload(files, path, data, **opts):
+        if agent.INBOX_SUFFIX in path:
+            sizes.append(len(data))
+            if len(data) == agent.MAX_INPUT_BLOCK:
+                if mode == "permanent_upload" or (mode == "timeout" and not errors):
+                    errors.append(path)
+                    raise TimeoutError
+                if mode == "corrupt" and not errors:
+                    errors.append(path)
+                    data = data[:-1]
+        elif path.endswith(".partial"):
+            assert len(data) < 2048
+        return write(files, path, data, **opts)
+
+    def collect(files, path, **opts):
+        data = read(files, path, **opts)
+        if path.endswith(agent.RESULT + agent.RESPONSE):
+            if mode == "lost_receipt" and not errors:
+                errors.append(path)
+                raise ConnectionError
+            if mode == "lost_body" and json.loads(data.split(b"\n", 1)[1])["number"] == 1:
+                errors.append(path)
+                return data[:-1]
+        return data
+
+    def one(runtime, out, n, raw):
+        row = json.loads(raw)
+        state.invocations.append(n)
+        assert row["request"]["prompt"] == (original if n == 1 else "tiny")
+        return {"line": n, "id": row["id"], "ok": True, "sent": True, "answer": "ok",
+                "thread_id": str(n), "started": time.time() - 0.01, "finished": time.time()}
+
+    monkeypatch.setattr(Files, "write", upload)
+    monkeypatch.setattr(Files, "read", collect)
+    monkeypatch.setattr(core, "one", one)
+    output = tmp_path / "out"
+    report = ags.run_batch(sdk, opts, task, source, output, [1], *ags.inspect_input(source))
+    assert report["released"] and not report["pending"] and report["rows"] == 2
+    assert max(sizes) == agent.MAX_INPUT_BLOCK and errors
+    first = json.loads((output / "by_id/large.json").read_text())
+    assert json.loads((output / "by_id/small.json").read_text())["ok"]
+    if mode == "permanent_upload":
+        assert state.invocations == [3] and report["failed"] == 1
+        assert first["sent"] is False and first["error"] == "input_upload_failed"
+    else:
+        assert sorted(state.invocations) == [1, 3]
+        if mode == "lost_body":
+            assert report["failed"] == 1 and first["error"] == "result_download_unconfirmed"
+            assert first["sent"] and first[core.PICKUP]
+        else:
+            assert first["ok"] and not report["failed"]
+
+
+def test_preloaded_rows_move_to_healthy_box_if_other_box_never_ready(tmp_path, monkeypatch):
+    sdk, opts, task, source, state = setup_fixture(tmp_path, monkeypatch, 12)
+    original = ags.SandboxSlot.setup
+
+    def setup(slot):
+        if slot.number == 1:
+            raise ags.MissingDependencies
+        original(slot)
+
+    def one(runtime, out, n, raw):
+        assert runtime["slot"] == 2
+        state.invocations.append(n)
+        return {"line": n, "id": json.loads(raw)["id"], "ok": True, "sent": True, "answer": "ok"}
+
+    monkeypatch.setattr(ags.SandboxSlot, "setup", setup)
+    monkeypatch.setattr(core, "one", one)
+    report = ags.run_batch(sdk, opts, task, source, tmp_path / "out", [1, 1], *ags.inspect_input(source))
+    assert report["released"] and report["initialization_failed"] == 1
+    assert sorted(state.invocations) == list(range(1, 13))
+    assert report["rows"] == 12 and not report["failed"]
+
+
+@pytest.mark.parametrize("mode", ["success_warning", "interrupted", "partial", "missing_marker", "bad_marker"])
+def test_ticket_recovery_and_safe_retry(tmp_path, monkeypatch, mode):
+    sdk, opts, task, source, state = setup_fixture(tmp_path, monkeypatch, 12)
+    task["max_retries"] = 2
+    task["deadline"] = time.time() + 12
+    read, exists = Files.read, Files.exists
+
+    def marker(files, path, user):
+        p = files.path(path, user)
+        return p.is_file() and b'"stored": true' in p.read_bytes()
+
+    def read_result(files, path, **opts):
+        if mode == "bad_marker" and marker(files, path, opts["user"]):
+            raise OSError("unreadable receipt")
+        return read(files, path, **opts)
+
+    def has_file(files, path, **opts):
+        if mode == "missing_marker" and marker(files, path, opts["user"]):
+            return False
+        return exists(files, path, **opts)
+
+    def one(runtime, out, n, raw):
+        state.invocations.append(n)
+        result = {"line": n, "id": json.loads(raw)["id"], "ok": True, "sent": True, "answer": "yes",
+                  "thread_id": f"test-{n}", "started": time.time(), "finished": time.time()}
+        if n == 1:
+            if mode == "success_warning":
+                result["account_issue"] = core.AUTH_FAILURE
+            if mode in ("partial", "interrupted"):
+                result.update(ok=False, answer="partial" if mode == "partial" else "", error="EOFError")
+        return result
+
+    monkeypatch.setattr(Files, "exists", has_file)
+    monkeypatch.setattr(Files, "read", read_result)
+    monkeypatch.setattr(slots, "runtime_problem", lambda runtime: None)
+    monkeypatch.setattr(core, "one", one)
+    output = tmp_path / "out"
+    report = ags.run_batch(sdk, opts, task, source, output, [1], *ags.inspect_input(source))
+    assert report["released"] and report["pending"] == 0 and report["threads"] == 12
+    assert report["failed"] == int(mode in ("partial", "interrupted"))
+    assert not report["replacements"] and not report["pipeline"]["deferred"]
+    assert sorted(state.invocations) == list(range(1, 13))
+    if mode == "partial":
+        assert json.loads((output / "by_id/item_1.json").read_bytes())["answer"] == "partial"
+
+
+def test_incremental_commit_while_another_model_is_active(tmp_path, monkeypatch):
+    sdk, opts, task, source, state = setup_fixture(tmp_path, monkeypatch, 2)
+    output = tmp_path / "out"
+    waiting = threading.Event()
+
+    def one(runtime, out, n, raw):
+        state.invocations.append(n)
+        if n == 1:
+            assert waiting.wait(5)
+        else:
+            waiting.set()
+            deadline = time.time() + 5
+            while time.time() < deadline and not (output / "by_id/item_1.json").is_file():
+                time.sleep(0.01)
+            assert (output / "by_id/item_1.json").is_file()
+        return {"line": n, "id": json.loads(raw)["id"], "ok": True, "sent": True, "answer": "ok"}
+
+    monkeypatch.setattr(core, "one", one)
+    result = ags.run_batch(sdk, opts, task, source, output, [1], *ags.inspect_input(source))
+    assert result["released"] and result["rows"] == 2 and not result["failed"]
+
+
+def test_detached_images_duplicate_ids_and_private_tickets(tmp_path, monkeypatch):
+    import hashlib
+
+    sdk, opts, task, source, state = setup_fixture(tmp_path, monkeypatch, 3)
+    source.write_text('{"id":"same","request":{"prompt":"sample"}}\n' * 3)
+    payload = b"\x89PNG\r\n\x1a\n" + bytes(32) + b"IEND\xaeB`\x82"
+    digest = hashlib.sha256(payload).hexdigest()
+
+    def one(runtime, out, n, raw):
+        state.invocations.append(n)
+        (out / "fixture.png").write_bytes(payload)
+        return {"line": n, "id": "same", "ok": True, "sent": True, "answer": "",
+                "images": [{"path": "fixture.png"}], "thread_id": f"t-{n}",
+                "started": time.time() - 0.001, "finished": time.time()}
+
+    monkeypatch.setattr(core, "one", one)
+    output = tmp_path / "out"
+    report = ags.run_batch(sdk, opts, task, source, output, [1], *ags.inspect_input(source))
+    assert report["threads"] == report["rows"] == report["images"] == 3
+    assert not report["failed"] and report["released"]
+    records = [json.loads(p.read_bytes()) for p in (output / core.BY_ID).rglob("*.json")]
+    assert sorted(r["line"] for r in records) == [1, 2, 3]
+    for r in records:
+        assert r["images"][0]["sha256"] == digest
+        assert (output / r["images"][0]["path"]).read_bytes() == payload
+        assert core.PICKUP not in r and "_epoch" not in r
